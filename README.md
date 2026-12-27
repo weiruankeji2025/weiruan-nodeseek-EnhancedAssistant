@@ -1,3 +1,5 @@
+**[中文](README.md) | [English](README.en.md)**
+
 # NodeSeek 增强助手
 
 [![GitHub stars](https://img.shields.io/github/stars/weiruankeji2025/weiruan-nodeseek-EnhancedAssistant)](https://github.com/weiruankeji2025/weiruan-nodeseek-EnhancedAssistant)
