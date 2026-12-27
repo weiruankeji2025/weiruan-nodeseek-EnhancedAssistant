@@ -30,7 +30,7 @@ A clean, efficient userscript that enhances the NodeSeek forum with automatic ch
 2. Click to install the script: [nodeseek-auto-checkin.user.js](./nodeseek-auto-checkin.user.js)
 3. Visit the NodeSeek forum and it takes effect automatically
 
-After installation, a sidebar appears on the right side of the page (when the screen is wider than 1400px) with cards for auto page-turning, keyword settings, keyword monitoring, latest trades and latest giveaways.
+After installation, a sidebar appears on the right side of the page (when the screen is wider than 800px) with cards for auto page-turning, keyword settings, keyword monitoring, latest trades and latest giveaways.
 
 ### Auto page-turning
 
@@ -74,7 +74,7 @@ Check-in mode: `RANDOM_MODE: true` gives a random 0–10 points (default); `fals
 
 ### FAQ
 
-**Q: The sidebar doesn't show?** A: It only appears when the screen is wider than 1400px. Resize the browser window.
+**Q: The sidebar doesn't show?** A: It only appears when the screen is wider than 800px. Resize the browser window.
 
 **Q: Saved keyword settings didn't take effect?** A: Saving refreshes the keyword-monitoring card automatically; if nothing matches it shows "暂无匹配" (no matches).
 
@@ -97,3 +97,8 @@ Check-in mode: `RANDOM_MODE: true` gives a random 0–10 points (default); `fals
 ## License
 
 [MIT](LICENSE)
+
+
+## v2.7.0
+
+Stability release: Beijing-time dates, merged/cached homepage requests, 3-minute keyword polling with jitter, background-tab pause and failure backoff, check-in lock and cooldown, win-detection queue rotation/expiry/username escaping, settings validation, auto-page interval clamping, bare-domain support and update URLs. Not yet tested with a real logged-in session.

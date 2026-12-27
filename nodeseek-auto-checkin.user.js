@@ -1,10 +1,14 @@
 // ==UserScript==
 // @name         NodeSeek 增强助手
-// @namespace    https://github.com/weiruankeji2025/weiruan-nodeseek-Sign.in
-// @version      2.6.1
+// @namespace    https://github.com/weiruankeji2025/weiruan-nodeseek-EnhancedAssistant
+// @version      2.7.0
 // @description  NodeSeek论坛增强：自动签到 + 交易监控 + 抽奖追踪 + 关键字监控 + 自动翻页
 // @author       weiruankeji2025
 // @match        https://www.nodeseek.com/*
+// @match        https://nodeseek.com/*
+// @updateURL    https://raw.githubusercontent.com/weiruankeji2025/weiruan-nodeseek-EnhancedAssistant/main/nodeseek-auto-checkin.user.js
+// @downloadURL  https://raw.githubusercontent.com/weiruankeji2025/weiruan-nodeseek-EnhancedAssistant/main/nodeseek-auto-checkin.user.js
+// @supportURL   https://github.com/weiruankeji2025/weiruan-nodeseek-EnhancedAssistant/issues
 // @icon         https://www.nodeseek.com/favicon.ico
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -33,7 +37,7 @@
         WIN_CHECK_INTERVAL: 10 * 60 * 1000,
         KEYWORDS_EXACT: ['VPS', 'CN2', 'GIA'],
         KEYWORDS_FUZZY: ['优惠', '特价', '免费', '白嫖', '羊毛'],
-        KEYWORD_MONITOR_INTERVAL: 30 * 1000,
+        KEYWORD_MONITOR_INTERVAL: 180 * 1000, // v2.7 降频至3分钟
         KEYWORD_MONITOR_ENABLED: true,
         AUTO_PAGE_ENABLED: false,
         AUTO_PAGE_INTERVAL: 60
@@ -185,10 +189,10 @@
     `);
 
     // ==================== 设置管理 ====================
+    const isPlainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+    const clampInt = (v, min, max, dflt) => { const n = Number(v); return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : dflt; };
     const getSettings = () => {
-        try {
-            return GM_getValue(CONFIG.SETTINGS_KEY) || {};
-        } catch { return {}; }
+        try { const v = GM_getValue(CONFIG.SETTINGS_KEY); return isPlainObject(v) ? v : {}; } catch { return {}; }
     };
 
     const saveSetting = (key, value) => {
@@ -202,7 +206,7 @@
         return settings[key] !== undefined ? settings[key] : defaultValue;
     };
 
-    const getScale = () => getSetting('sidebarScale', 100);
+    const getScale = () => clampInt(getSetting('sidebarScale', 100), 50, 150, 100);
     const setScale = (scale) => {
         scale = Math.max(50, Math.min(150, scale));
         saveSetting('sidebarScale', scale);
@@ -217,23 +221,42 @@
         }
     };
 
-    const getSidebarVisible = () => getSetting('sidebarVisible', true);
+    const getSidebarVisible = () => getSetting('sidebarVisible', true) !== false;
     const setSidebarVisible = (visible) => saveSetting('sidebarVisible', visible);
 
+    const sanitizeKeywords = list => {
+        if (!Array.isArray(list)) return [];
+        const seen = new Set(), out = [];
+        for (const raw of list) {
+            if (typeof raw !== 'string') continue;
+            const kw = raw.trim().slice(0, 50);
+            const key = kw.toLowerCase();
+            if (!kw || seen.has(key)) continue;
+            seen.add(key); out.push(kw);
+            if (out.length >= 30) break;
+        }
+        return out;
+    };
     const getKeywords = () => {
         try {
             const saved = GM_getValue(CONFIG.KEYWORD_KEY);
-            if (saved) return saved;
+            if (isPlainObject(saved)) return { exact: sanitizeKeywords(saved.exact), fuzzy: sanitizeKeywords(saved.fuzzy) };
         } catch {}
-        return { exact: CONFIG.KEYWORDS_EXACT, fuzzy: CONFIG.KEYWORDS_FUZZY };
+        return { exact: [...CONFIG.KEYWORDS_EXACT], fuzzy: [...CONFIG.KEYWORDS_FUZZY] };
     };
-
     const saveKeywords = (exact, fuzzy) => {
-        GM_setValue(CONFIG.KEYWORD_KEY, { exact, fuzzy });
+        GM_setValue(CONFIG.KEYWORD_KEY, { exact: sanitizeKeywords(exact), fuzzy: sanitizeKeywords(fuzzy) });
     };
 
     // ==================== 工具函数 ====================
-    const getToday = () => new Date().toISOString().slice(0, 10);
+    const getToday = (date = new Date()) => {
+        try {
+            const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+            const m = Object.fromEntries(parts.map(x => [x.type, x.value]));
+            return `${m.year}-${m.month}-${m.day}`;
+        } catch { return new Date(date.getTime() + 8 * 3600e3).toISOString().slice(0, 10); }
+    };
+    const escapeRegExp = str => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const hasCheckedIn = () => GM_getValue(CONFIG.STORAGE_KEY) === getToday();
     const notify = (title, text, onclick) => {
         GM_notification({ title, text, timeout: 5000, onclick });
@@ -339,58 +362,77 @@
 
     const doCheckin = async () => {
         if (hasCheckedIn()) return;
+        const now = Date.now();
         try {
-            // 获取 CSRF token
+            const lock = Number(GM_getValue('ns_checkin_lock')) || 0;
+            if (now - lock < 60 * 1000) return; // 多标签锁
+            const fail = GM_getValue('ns_checkin_fail');
+            if (isPlainObject(fail) && fail.date === getToday() && Number(fail.next) > now) return; // 失败冷却
+            GM_setValue('ns_checkin_lock', now);
+        } catch {}
+        const recordFail = () => {
+            try {
+                const prev = GM_getValue('ns_checkin_fail');
+                const count = (isPlainObject(prev) && prev.date === getToday() ? clampInt(prev.count, 0, 20, 0) : 0) + 1;
+                const wait = Math.min(60, 5 * Math.pow(2, count - 1)) * 60 * 1000;
+                GM_setValue('ns_checkin_fail', { date: getToday(), count, next: Date.now() + wait });
+            } catch {}
+        };
+        try {
             const csrfToken = getCSRFToken();
-            const headers = {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'X-Requested-With': 'XMLHttpRequest'
-            };
-            if (csrfToken) {
-                headers['X-CSRF-Token'] = csrfToken;
-            }
-
-            const res = await fetch(CONFIG.API_URL, {
-                method: 'POST',
-                headers,
-                credentials: 'include',
-                body: `random=${CONFIG.RANDOM_MODE}`
-            });
-            const data = await res.json();
+            const headers = { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' };
+            if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+            const res = await fetch(CONFIG.API_URL, { method: 'POST', headers, credentials: 'include', body: `random=${CONFIG.RANDOM_MODE}` });
+            let data = null;
+            try { data = await res.json(); } catch {}
+            if (!res.ok || !isPlainObject(data)) { recordFail(); console.warn('[NS助手] 签到失败 HTTP', res.status); return; }
             if (data.success) {
                 GM_setValue(CONFIG.STORAGE_KEY, getToday());
                 notify('签到成功', data.message || '获得鸡腿奖励！');
-                console.log('[NS助手] 签到成功:', data);
-            } else if (data.message?.includes('已完成') || data.message?.includes('已签到') || data.message?.includes('already')) {
+            } else if (/已完成|已签到|already/i.test(String(data.message || ''))) {
                 GM_setValue(CONFIG.STORAGE_KEY, getToday());
-                console.log('[NS助手] 今日已签到');
-            } else {
-                console.warn('[NS助手] 签到返回:', data);
-            }
-        } catch (e) {
-            console.error('[NS助手] 签到异常:', e);
-        }
+            } else { recordFail(); console.warn('[NS助手] 签到返回:', data); }
+        } catch (e) { recordFail(); console.error('[NS助手] 签到异常:', e); }
+        finally { try { GM_setValue('ns_checkin_lock', 0); } catch {} }
     };
 
     // ==================== 数据获取（优化内存） ====================
-    const fetchPageTitles = async (url) => {
-        try {
-            const res = await fetch(url, { credentials: 'include' });
-            if (!res.ok) return [];
-            const html = await res.text();
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            const posts = [], seen = new Set();
-            doc.querySelectorAll('a[href*="/post-"]').forEach(link => {
-                const href = link.getAttribute('href');
-                const postId = extractPostId(href);
-                const title = link.textContent?.trim();
-                if (!postId || !title || title.length < 3 || seen.has(postId)) return;
-                if (link.closest('.pagination')) return;
-                seen.add(postId);
-                posts.push({ id: postId, title, url: href.startsWith('http') ? href : `https://www.nodeseek.com${href}` });
-            });
-            return posts;
-        } catch { return []; }
+    const pageCache = new Map(); // url -> {at, posts, promise, fails, nextAt}
+    const fetchPageTitles = async (url, force = false) => {
+        const now = Date.now();
+        let entry = pageCache.get(url);
+        if (!force && entry?.posts && now - entry.at < 120 * 1000) return entry.posts; // 2分钟共享缓存
+        if (entry?.promise) return entry.promise;
+        if (!force && entry?.nextAt > now) return entry.posts || []; // 退避期不请求
+        if (!entry) { entry = { at: 0, posts: null, promise: null, fails: 0, nextAt: 0 }; pageCache.set(url, entry); }
+        entry.promise = (async () => {
+            try {
+                const res = await fetch(url, { credentials: 'include' });
+                if (!res.ok) throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
+                const html = await res.text();
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const posts = [], seen = new Set();
+                doc.querySelectorAll('a[href*="/post-"]').forEach(link => {
+                    const href = link.getAttribute('href');
+                    const postId = extractPostId(href);
+                    const title = link.textContent?.trim();
+                    if (!postId || !title || title.length < 3 || seen.has(postId)) return;
+                    if (link.closest('.pagination')) return;
+                    seen.add(postId);
+                    let abs = href;
+                    try { abs = new URL(href, location.origin).href; } catch {}
+                    posts.push({ id: postId, title, url: abs });
+                });
+                entry.at = Date.now(); entry.posts = posts; entry.fails = 0; entry.nextAt = 0;
+                return posts;
+            } catch (e) {
+                entry.fails = (entry.fails || 0) + 1;
+                const base = (e.status === 429 || e.status === 403) ? 10 : 2; // 分钟
+                entry.nextAt = Date.now() + Math.min(60, base * Math.pow(2, entry.fails - 1)) * 60 * 1000;
+                return entry.posts || [];
+            } finally { entry.promise = null; }
+        })();
+        return entry.promise;
     };
 
     // ==================== 交易帖获取 ====================
@@ -437,37 +479,63 @@
     };
 
     // ==================== 中奖检测（优化） ====================
+    const getCurrentUsername = (root = document) => {
+        const selectors = ['header [data-username]', 'nav [data-username]', '.user-info [data-username]', '[class*="user"] [data-username]'];
+        for (const sel of selectors) { const el = root.querySelector?.(sel); const u = el?.getAttribute?.('data-username'); if (u) return u.trim(); }
+        try { const saved = GM_getValue('ns_username'); if (typeof saved === 'string' && saved) return saved; } catch {}
+        return null;
+    };
     const checkWinStatus = async () => {
-        const participated = GM_getValue(CONFIG.WIN_CHECK_KEY) || {};
-        const postIds = Object.keys(participated).filter(id => !participated[id].won).slice(0, 2);
-        for (const postId of postIds) {
+        if (document.hidden) return;
+        let participated = GM_getValue(CONFIG.WIN_CHECK_KEY);
+        if (!isPlainObject(participated)) participated = {};
+        const now = Date.now();
+        let changed = false;
+        for (const id of Object.keys(participated)) {
+            const rec = participated[id];
+            if (!isPlainObject(rec)) { delete participated[id]; changed = true; continue; }
+            const added = Number(rec.addedAt) || now;
+            if (now - added > 30 * 24 * 3600e3 || (rec.ended && now - (Number(rec.endedAt) || added) > 7 * 24 * 3600e3)) { delete participated[id]; changed = true; }
+        }
+        const queue = Object.keys(participated).filter(id => !participated[id].won && !participated[id].ended)
+            .sort((a, b) => (Number(participated[a].lastChecked) || 0) - (Number(participated[b].lastChecked) || 0)).slice(0, 2); // 轮换
+        for (const postId of queue) {
+            participated[postId].lastChecked = now; changed = true;
             try {
-                const res = await fetch(`https://www.nodeseek.com/post-${postId}.html`, { credentials: 'include' });
+                const res = await fetch(`${location.origin}/post-${postId}.html`, { credentials: 'include' });
                 if (!res.ok) continue;
                 const html = await res.text();
-                const userMatch = html.match(/data-username="([^"]+)"/);
-                if (!userMatch) continue;
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                const user = participated[postId].username || getCurrentUsername(doc);
+                if (!user) continue;
                 if (/已开奖|开奖结果|中奖名单/i.test(html)) {
-                    participated[postId].ended = true;
-                    if (new RegExp(`@${userMatch[1]}|恭喜\\s*${userMatch[1]}`, 'i').test(html)) {
+                    participated[postId].ended = true; participated[postId].endedAt = now;
+                    const u = escapeRegExp(user);
+                    if (new RegExp(`@${u}(?![\\w-])|恭喜\\s*@?${u}(?![\\w-])`, 'i').test(html)) {
                         participated[postId].won = true;
                         notify('🎉 恭喜中奖！', `您在「${truncate(participated[postId].title, 20)}」中奖了！`);
                     }
-                    GM_setValue(CONFIG.WIN_CHECK_KEY, participated);
                 }
             } catch {}
         }
+        if (changed) GM_setValue(CONFIG.WIN_CHECK_KEY, participated);
     };
 
     const monitorLotteryParticipation = () => {
         const postId = extractPostId(location.href);
         if (!postId || !/抽奖|开奖/i.test(document.title)) return;
         setTimeout(() => {
-            const user = document.querySelector('[data-username]')?.getAttribute('data-username');
-            if (user && document.querySelector(`[href*="${user}"]`)) {
-                const participated = GM_getValue(CONFIG.WIN_CHECK_KEY) || {};
+            const user = getCurrentUsername();
+            if (!user) return;
+            try { GM_setValue('ns_username', user); } catch {}
+            const participatedInPost = [...document.querySelectorAll('a[href]')].some(a => {
+                try { const path = new URL(a.href, location.origin).pathname; return path === `/member/${user}` || path === `/member/${encodeURIComponent(user)}`; } catch { return false; }
+            });
+            if (participatedInPost) {
+                let participated = GM_getValue(CONFIG.WIN_CHECK_KEY);
+                if (!isPlainObject(participated)) participated = {};
                 if (!participated[postId]) {
-                    participated[postId] = { title: document.title.replace(/ - NodeSeek$/, ''), addedAt: Date.now() };
+                    participated[postId] = { title: document.title.replace(/ - NodeSeek$/, ''), addedAt: Date.now(), username: user };
                     GM_setValue(CONFIG.WIN_CHECK_KEY, participated);
                 }
             }
@@ -518,30 +586,39 @@
     let keywordTimer = null;
     const startKeywordMonitor = () => {
         if (!CONFIG.KEYWORD_MONITOR_ENABLED || keywordTimer) return;
+        const schedule = (delay) => { keywordTimer = setTimeout(check, delay); };
         const check = async () => {
-            const matches = await fetchKeywordMatches();
-            const newMatches = matches.filter(m => !m.notified).slice(0, 3);
-            for (const m of newMatches) {
-                notify(`🔍 ${m.keyword}`, truncate(m.title, 30), () => window.open(m.url, '_blank'));
-                markPostNotified(m.id);
+            keywordTimer = null;
+            if (!document.hidden) { // 后台暂停
+                const matches = await fetchKeywordMatches();
+                const newMatches = matches.filter(m => !m.notified).slice(0, 3);
+                for (const m of newMatches) {
+                    notify(`🔍 ${m.keyword}`, truncate(m.title, 30), () => window.open(m.url, '_blank'));
+                    markPostNotified(m.id);
+                }
+                if (newMatches.length && sidebarInstance) {
+                    const card = sidebarInstance.querySelector('.ns-card.keyword');
+                    if (card) renderKeywordCard(card, matches); // 复用结果不重抓
+                }
             }
-            if (newMatches.length && sidebarInstance) {
-                const card = sidebarInstance.querySelector('.ns-card.keyword');
-                if (card) renderKeywordCard(card, await fetchKeywordMatches());
-            }
+            schedule(CONFIG.KEYWORD_MONITOR_INTERVAL + Math.random() * 30000); // 抖动
         };
-        setTimeout(check, 3000);
-        keywordTimer = setInterval(check, CONFIG.KEYWORD_MONITOR_INTERVAL);
+        schedule(3000);
     };
 
     // ==================== 自动翻页 ====================
     let autoPageTimer = null, autoPageCountdown = 0, autoPageRunning = false;
 
-    const getAutoPageInterval = () => getSetting('autoPageInterval', CONFIG.AUTO_PAGE_INTERVAL);
+    const getAutoPageInterval = () => clampInt(getSetting('autoPageInterval', CONFIG.AUTO_PAGE_INTERVAL), 10, 300, CONFIG.AUTO_PAGE_INTERVAL);
 
     const goToNextPage = () => {
-        const next = document.querySelector('a.next, a[rel="next"], .pagination a:last-child');
-        if (next?.href) { location.href = next.href; return; }
+        const candidates = document.querySelectorAll('a.next, a[rel="next"], .pagination a');
+        for (const next of candidates) {
+            const disabled = next.classList.contains('disabled') || next.getAttribute('aria-disabled') === 'true' || !next.getAttribute('href') || next.getAttribute('href') === '#';
+            const label = (next.textContent || '') + ' ' + (next.getAttribute('aria-label') || '');
+            const isNext = next.classList.contains('next') || next.getAttribute('rel') === 'next' || /下一页|next|›|»/i.test(label);
+            if (!disabled && isNext && next.href && next.href !== location.href) { location.href = next.href; return; }
+        }
         const url = location.href, match = url.match(/[?&]page=(\d+)/);
         location.href = match ? url.replace(/([?&]page=)\d+/, `$1${+match[1]+1}`) : (url.includes('?') ? url+'&page=2' : url+'?page=2');
     };
@@ -558,7 +635,7 @@
     const startAutoPage = (interval) => {
         if (autoPageRunning) return;
         autoPageRunning = true;
-        autoPageCountdown = interval || getAutoPageInterval();
+        autoPageCountdown = clampInt(interval, 10, 300, getAutoPageInterval());
         autoPageTimer = setInterval(() => {
             autoPageCountdown--;
             updateAutoPageUI();
@@ -677,10 +754,10 @@
         });
 
         // 自动翻页
-        sidebar.querySelector('.ns-btn.start').onclick = e => { e.stopPropagation(); const v = +document.getElementById('ns-interval').value || 60; saveSetting('autoPageInterval', v); startAutoPage(v); };
+        sidebar.querySelector('.ns-btn.start').onclick = e => { e.stopPropagation(); const v = clampInt(document.getElementById('ns-interval').value, 10, 300, 60); document.getElementById('ns-interval').value = v; saveSetting('autoPageInterval', v); startAutoPage(v); };
         sidebar.querySelector('.ns-btn.stop').onclick = e => { e.stopPropagation(); stopAutoPage(); };
         sidebar.querySelector('.ns-btn.next').onclick = e => { e.stopPropagation(); goToNextPage(); };
-        document.getElementById('ns-interval').onchange = e => saveSetting('autoPageInterval', +e.target.value || 60);
+        document.getElementById('ns-interval').onchange = e => { const v = clampInt(e.target.value, 10, 300, 60); e.target.value = v; saveSetting('autoPageInterval', v); };
 
         // 缩放控制
         const updateZoomDisplay = (val) => { document.getElementById('ns-zoom-value').textContent = val + '%'; };
@@ -708,14 +785,14 @@
         const body = card.querySelector('.ns-card-body');
         if (!items?.length) {
             const kw = getKeywords(), all = [...kw.exact, ...kw.fuzzy].join(', ');
-            body.innerHTML = `<div class="ns-empty">暂无匹配<br><span style="font-size:8px;color:#bbb">${truncate(all, 25)}</span></div>`;
+            body.innerHTML = `<div class="ns-empty">暂无匹配<br><span style="font-size:8px;color:#bbb">${escapeHtml(truncate(all, 25))}</span></div>`;
             return;
         }
         body.innerHTML = items.slice(0, 6).map(i => `
             <div class="ns-item ns-keyword-match ${i.visited?'visited':''}" data-id="${i.id}">
                 <a href="${escapeHtml(i.url)}" target="_blank" title="${escapeHtml(i.title)}">
                     <div class="ns-item-row">
-                        <span class="ns-tag ${i.matchType}">${i.tag}</span>
+                        <span class="ns-tag ${i.matchType === 'exact' ? 'exact' : 'fuzzy'}">${escapeHtml(i.tag)}</span>
                         <span class="ns-title">${escapeHtml(truncate(i.title, 12))}</span>
                         ${i.visited?'<span class="ns-visited-mark">[已浏览]</span>':''}
                     </div>
@@ -727,12 +804,12 @@
 
     const renderItemCard = (card, items, emptyText) => {
         const body = card.querySelector('.ns-card-body');
-        if (!items?.length) { body.innerHTML = `<div class="ns-empty">${emptyText}</div>`; return; }
+        if (!items?.length) { body.innerHTML = `<div class="ns-empty">${escapeHtml(emptyText)}</div>`; return; }
         body.innerHTML = items.map(i => `
             <div class="ns-item ${i.visited?'visited':''}" data-id="${i.id}">
                 <a href="${escapeHtml(i.url)}" target="_blank" title="${escapeHtml(i.title)}">
                     <div class="ns-item-row">
-                        <span class="ns-tag ${i.type||i.tag?.toLowerCase()}">${i.tag}</span>
+                        <span class="ns-tag ${['sell','buy','lottery'].includes(i.type) ? i.type : 'lottery'}">${escapeHtml(i.tag)}</span>
                         <span class="ns-title">${escapeHtml(truncate(i.title, 14))}</span>
                         ${i.visited?'<span class="ns-visited-mark">[已浏览]</span>':''}
                     </div>
@@ -752,7 +829,7 @@
 
     // ==================== 初始化 ====================
     const init = async () => {
-        console.log('[NS助手] v2.6.1');
+        console.log('[NS助手] v2.7.0');
         trackCurrentPost();
         markVisitedPostsOnPage();
         const observer = new MutationObserver(markVisitedPostsOnPage);
